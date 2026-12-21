@@ -1,7 +1,6 @@
 package com.example
 
 import android.app.DownloadManager
-import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
@@ -17,6 +16,11 @@ import android.webkit.URLUtil
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.webkit.URLUtilCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -27,6 +31,8 @@ import java.util.Locale
 
 object DownloadHelper {
   private const val TAG = "AIStudioDownload"
+  private val INVALID_FILENAME_CHARS = Regex("[/\\\\:*?\"<>|]")
+  private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   fun downloadDirectUrl(
     context: Context,
@@ -34,51 +40,62 @@ object DownloadHelper {
     contentDisposition: String?,
     mimetype: String?
   ) {
+    val appContext = context.applicationContext
     try {
       val source = Uri.parse(url)
-      val request = DownloadManager.Request(source)
-      val cookies = CookieManager.getInstance().getCookie(url)
-      if (cookies != null) {
-        request.addRequestHeader("Cookie", cookies)
+      val scheme = source.scheme?.lowercase(Locale.ROOT)
+      if (scheme != "http" && scheme != "https") {
+        if (scheme == "data") {
+          saveDataUrl(appContext, url, mimetype)
+          return
+        }
+        showToast(appContext, appContext.getString(R.string.download_failed))
+        return
       }
-      request.addRequestHeader("Accept", "*/*")
-      request.addRequestHeader("Referer", url)
-      request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
 
-      val dispFilename = if (contentDisposition != null) {
-        URLUtilCompat.getFilenameFromContentDisposition(contentDisposition)
-      } else {
-        null
+      val request = DownloadManager.Request(source).apply {
+        CookieManager.getInstance().getCookie(url)?.let { cookies ->
+          addRequestHeader("Cookie", cookies)
+        }
+        addRequestHeader("Accept", "*/*")
+        addRequestHeader("Referer", url)
+        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+      }
+
+      val dispFilename = contentDisposition?.let {
+        runCatching { URLUtilCompat.getFilenameFromContentDisposition(it) }.getOrNull()
       }
       val guessedFilename = URLUtil.guessFileName(url, contentDisposition, mimetype)
-      val filename: String = when {
+      val rawFilename = when {
         !dispFilename.isNullOrBlank() -> dispFilename
         !guessedFilename.isNullOrBlank() -> guessedFilename
         else -> "AIStudio_download_${System.currentTimeMillis()}"
       }
+      val filename = sanitizeFilename(rawFilename, mimetype)
 
       request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
-      val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-      dm?.enqueue(request)
-      Toast.makeText(context, "${context.getString(R.string.download)}\n$filename", Toast.LENGTH_SHORT).show()
+      val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+      if (dm == null) {
+        showToast(appContext, appContext.getString(R.string.download_failed))
+        return
+      }
+      dm.enqueue(request)
+      showToast(appContext, "${appContext.getString(R.string.download)}\n$filename")
     } catch (e: Exception) {
-      Log.e(TAG, "Download failed", e)
-      Toast.makeText(context, context.getString(R.string.download_failed), Toast.LENGTH_SHORT).show()
+      if (BuildConfig.DEBUG) Log.e(TAG, "Download failed", e)
+      showToast(appContext, appContext.getString(R.string.download_failed))
     }
   }
 
   fun downloadBlob(
-    context: Context,
     webView: WebView,
     url: String,
     suggestedFilename: String?,
-    suggestedMimetype: String?,
-    onSaveSuccess: (String) -> Unit,
-    onSaveError: () -> Unit
+    suggestedMimetype: String?
   ) {
     val jsObject = AIStudioConfig.DOWNLOAD_JS_OBJECT
-    val cleanName = JSONObject.quote(suggestedFilename ?: "")
-    val cleanType = JSONObject.quote(suggestedMimetype ?: "")
+    val cleanName = JSONObject.quote(suggestedFilename.orEmpty())
+    val cleanType = JSONObject.quote(suggestedMimetype.orEmpty())
     val cleanUrl = JSONObject.quote(url)
 
     val js = """
@@ -88,24 +105,18 @@ object DownloadHelper {
           .then(function(b){
             var fr = new FileReader();
             fr.onload = function(){
-              var data = fr.result;
               var info = {
                 name: $cleanName,
                 type: b.type || $cleanType,
-                data: data
+                data: fr.result
               };
               if (window.$jsObject && window.$jsObject.postMessage) {
                 window.$jsObject.postMessage(JSON.stringify(info));
               }
             };
-            fr.onerror = function(){
-              console.error('Blob read error', fr.error);
-            };
             fr.readAsDataURL(b);
           })
-          .catch(function(err){
-            console.error('Blob fetch error', err);
-          });
+          .catch(function(){});
       })();
     """.trimIndent()
 
@@ -114,44 +125,86 @@ object DownloadHelper {
 
   fun saveBlobJson(
     context: Context,
-    jsonString: String,
-    onSuccess: (String) -> Unit,
-    onError: () -> Unit
+    jsonString: String
   ) {
-    Thread {
-      try {
+    val appContext = context.applicationContext
+    ioScope.launch {
+      val result = runCatching {
         val blob = JSONObject(jsonString)
         if (blob.has("error")) throw IOException(blob.getString("error"))
-        val mimetype = blob.optString("type")
+        val mimetype = blob.optString("type").ifBlank { null }
         val data = blob.getString("data")
         val commaIdx = data.indexOf(',')
         val base64Data = if (commaIdx != -1) data.substring(commaIdx + 1) else data
         val bytes = Base64.decode(base64Data, Base64.DEFAULT)
-        val filename = makeBlobFilename(blob.optString("name"), mimetype)
-
-        val savedPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-          saveToMediaStore(context, bytes, filename, mimetype)
-        } else {
-          saveToDownloadsFolder(context, bytes, filename, mimetype)
-        }
-
-        onSuccess(savedPath)
-      } catch (e: Exception) {
-        Log.e(TAG, "Error saving blob data", e)
-        onError()
+        val filename = sanitizeFilename(blob.optString("name"), mimetype)
+        saveBytes(appContext, bytes, filename, mimetype)
       }
-    }.start()
+
+      withContext(Dispatchers.Main) {
+        result.onSuccess { savedName ->
+          showToast(appContext, "${appContext.getString(R.string.download_saved)}\n$savedName")
+        }.onFailure { err ->
+          if (BuildConfig.DEBUG) Log.e(TAG, "Error saving blob data", err)
+          showToast(appContext, appContext.getString(R.string.download_failed))
+        }
+      }
+    }
   }
 
-  private fun makeBlobFilename(rawName: String?, mimetype: String?): String {
-    var name = (rawName ?: "").replace(Regex("[/\\\\:]"), "_")
+  private fun saveDataUrl(context: Context, dataUrl: String, fallbackMime: String?) {
+    ioScope.launch {
+      val result = runCatching {
+        val commaIdx = dataUrl.indexOf(',')
+        if (commaIdx == -1) throw IOException("Malformed data URL")
+        val header = dataUrl.substring(5, commaIdx)
+        val isBase64 = header.endsWith(";base64", ignoreCase = true)
+        val parsedMime = header.substringBefore(';').ifBlank { fallbackMime }
+        val payload = dataUrl.substring(commaIdx + 1)
+        val bytes = if (isBase64) {
+          Base64.decode(payload, Base64.DEFAULT)
+        } else {
+          Uri.decode(payload).toByteArray(Charsets.UTF_8)
+        }
+        val filename = sanitizeFilename(null, parsedMime)
+        saveBytes(context, bytes, filename, parsedMime)
+      }
+
+      withContext(Dispatchers.Main) {
+        result.onSuccess { savedName ->
+          showToast(context, "${context.getString(R.string.download_saved)}\n$savedName")
+        }.onFailure { err ->
+          if (BuildConfig.DEBUG) Log.e(TAG, "Error saving data URL", err)
+          showToast(context, context.getString(R.string.download_failed))
+        }
+      }
+    }
+  }
+
+  private fun saveBytes(
+    context: Context,
+    bytes: ByteArray,
+    filename: String,
+    mimetype: String?
+  ): String {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      saveToMediaStore(context, bytes, filename, mimetype)
+    } else {
+      saveToDownloadsFolder(context, bytes, filename, mimetype)
+    }
+  }
+
+  private fun sanitizeFilename(rawName: String?, mimetype: String?): String {
+    var name = rawName.orEmpty().replace(INVALID_FILENAME_CHARS, "_").trim()
     if (name.isBlank() || name.startsWith(".")) {
       val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
       name = "AIStudio_$timestamp"
     }
-    val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimetype)
-    if (!ext.isNullOrBlank() && !name.contains(".")) {
-      name = "$name.$ext"
+    if (!mimetype.isNullOrBlank() && !name.contains('.')) {
+      val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimetype)
+      if (!ext.isNullOrBlank()) {
+        name = "$name.$ext"
+      }
     }
     return name
   }
@@ -172,17 +225,24 @@ object DownloadHelper {
       put(MediaStore.Downloads.IS_PENDING, 1)
     }
 
-    val item = resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
+    val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    val item = resolver.insert(collection, values)
       ?: throw IOException("MediaStore insert returned null for $filename")
 
-    resolver.openOutputStream(item)?.use { out ->
-      out.write(bytes)
-    } ?: throw IOException("Could not open output stream for $item")
+    try {
+      resolver.openOutputStream(item)?.use { out ->
+        out.write(bytes)
+      } ?: throw IOException("Could not open output stream for $item")
 
-    values.clear()
-    values.put(MediaStore.Downloads.IS_PENDING, 0)
-    resolver.update(item, values, null, null)
-    return filename
+      values.clear()
+      values.put(MediaStore.Downloads.IS_PENDING, 0)
+      resolver.update(item, values, null, null)
+      return filename
+    } catch (e: Exception) {
+      // Remove orphan pending row so failed downloads do not pollute MediaStore
+      runCatching { resolver.delete(item, null, null) }
+      throw e
+    }
   }
 
   private fun saveToDownloadsFolder(
@@ -217,5 +277,9 @@ object DownloadHelper {
       null
     )
     return file.name
+  }
+
+  private fun showToast(context: Context, message: String) {
+    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
   }
 }
